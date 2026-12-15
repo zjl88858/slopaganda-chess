@@ -1,0 +1,373 @@
+#include "textflag.h"
+
+TEXT ·cpuid(SB),NOSPLIT,$0-24
+	MOVL leaf+0(FP), AX
+	MOVL sub+4(FP), CX
+	CPUID
+	MOVL AX, a+8(FP)
+	MOVL BX, b+12(FP)
+	MOVL CX, c+16(FP)
+	MOVL DX, d+20(FP)
+	RET
+
+TEXT ·xgetbv(SB),NOSPLIT,$0-4
+	XORL CX, CX
+	XGETBV
+	MOVL AX, ret+0(FP)
+	RET
+
+// All feature widths are positive multiples of 64 int16s.
+TEXT ·updateAVX2(SB),NOSPLIT,$0-26
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	MOVQ width+16(FP), CX
+update:
+	VMOVDQU (AX), Y0
+	VMOVDQU 32(AX), Y1
+	VMOVDQU 64(AX), Y2
+	VMOVDQU 96(AX), Y3
+	CMPW sign+24(FP), $1
+	JNE subtract
+	VPADDW (BX), Y0, Y0
+	VPADDW 32(BX), Y1, Y1
+	VPADDW 64(BX), Y2, Y2
+	VPADDW 96(BX), Y3, Y3
+	JMP store
+subtract:
+	VPSUBW (BX), Y0, Y0
+	VPSUBW 32(BX), Y1, Y1
+	VPSUBW 64(BX), Y2, Y2
+	VPSUBW 96(BX), Y3, Y3
+store:
+	VMOVDQU Y0, (AX)
+	VMOVDQU Y1, 32(AX)
+	VMOVDQU Y2, 64(AX)
+	VMOVDQU Y3, 96(AX)
+	ADDQ $128, AX
+	ADDQ $128, BX
+	SUBQ $64, CX
+	JNZ update
+	VZEROUPPER
+	RET
+
+// Ordinary moves and promotions change exactly two squares. Combine the
+// copy, subtraction(s) and addition in one pass through the accumulator.
+TEXT ·moveAVX2(SB),NOSPLIT,$0-48
+	MOVQ dst+0(FP), AX
+	MOVQ parent+8(FP), BX
+	MOVQ remove+16(FP), CX
+	MOVQ add+24(FP), DX
+	MOVQ captured+32(FP), R8
+	MOVQ width+40(FP), R9
+	XORQ R10, R10
+moveLoop:
+	VMOVDQU (BX)(R10*2), Y0
+	VMOVDQU 32(BX)(R10*2), Y1
+	VMOVDQU 64(BX)(R10*2), Y2
+	VMOVDQU 96(BX)(R10*2), Y3
+	VPSUBW (CX)(R10*2), Y0, Y0
+	VPSUBW 32(CX)(R10*2), Y1, Y1
+	VPSUBW 64(CX)(R10*2), Y2, Y2
+	VPSUBW 96(CX)(R10*2), Y3, Y3
+	VPADDW (DX)(R10*2), Y0, Y0
+	VPADDW 32(DX)(R10*2), Y1, Y1
+	VPADDW 64(DX)(R10*2), Y2, Y2
+	VPADDW 96(DX)(R10*2), Y3, Y3
+	TESTQ R8, R8
+	JZ moveStore
+	VPSUBW (R8)(R10*2), Y0, Y0
+	VPSUBW 32(R8)(R10*2), Y1, Y1
+	VPSUBW 64(R8)(R10*2), Y2, Y2
+	VPSUBW 96(R8)(R10*2), Y3, Y3
+moveStore:
+	VMOVDQU Y0, (AX)(R10*2)
+	VMOVDQU Y1, 32(AX)(R10*2)
+	VMOVDQU Y2, 64(AX)(R10*2)
+	VMOVDQU Y3, 96(AX)(R10*2)
+	ADDQ $64, R10
+	CMPQ R10, R9
+	JB moveLoop
+	VZEROUPPER
+	RET
+
+// Pack signed words to [0,255], restore linear order across the 128-bit
+// lanes, then clamp to 127 so the subsequent dot products remain exact.
+#define ACTIVATE_BLOCK(limit) \
+	VMOVDQU (BX), Y0; \
+	VMOVDQU 64(BX), Y1; \
+	VPACKUSWB 32(BX), Y0, Y0; \
+	VPACKUSWB 96(BX), Y1, Y1; \
+	VPERMQ $0xd8, Y0, Y0; \
+	VPERMQ $0xd8, Y1, Y1; \
+	VPMINUB limit, Y0, Y0; \
+	VPMINUB limit, Y1, Y1
+
+TEXT ·activateAVX2(SB),NOSPLIT,$0-16
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), BX
+	MOVL $0x7f7f7f7f, CX
+	VMOVD CX, X2
+	VPBROADCASTD X2, Y2
+	ACTIVATE_BLOCK(Y2)
+	VMOVDQU Y0, (AX)
+	VMOVDQU Y1, 32(AX)
+	VZEROUPPER
+	RET
+
+// Heavy's 32 groups each feed two outputs. Reuse the same 64 activations
+// for both dots, folding each pair down to two partial sums per 128-bit lane.
+// Packing uses AVX2, so AVX512BW is not needed.
+#define MIX_PAIR(out) \
+	ACTIVATE_BLOCK(Y9); \
+	VINSERTI64X4 $1, Y1, Z0, Z0; \
+	VPXORD Z2, Z2, Z2; \
+	VPXORD Z3, Z3, Z3; \
+	VPDPBUSD (CX), Z0, Z2; \
+	VPDPBUSD 64(CX), Z0, Z3; \
+	VEXTRACTI64X4 $1, Z2, Y4; \
+	VEXTRACTI64X4 $1, Z3, Y5; \
+	VPADDD Y4, Y2, Y2; \
+	VPADDD Y5, Y3, Y3; \
+	VPHADDD Y3, Y2, out; \
+	ADDQ $128, BX; \
+	ADDQ $128, CX
+
+TEXT ·mixVNNI512(SB),NOSPLIT,$0-32
+	MOVQ dst+0(FP), AX
+	MOVQ src+8(FP), BX
+	MOVQ w+16(FP), CX
+	MOVQ bias+24(FP), DX
+	VPXOR X8, X8, X8
+	MOVL $0x7f7f7f7f, R8
+	VMOVD R8, X9
+	VPBROADCASTD X9, Y9
+	MOVL $32, R8
+	VMOVD R8, X10
+	VPBROADCASTD X10, X10
+	MOVL $16, R8
+mixLoop:
+	MIX_PAIR(Y6)
+	MIX_PAIR(Y7)
+	VPHADDD Y7, Y6, Y6
+	VEXTRACTI128 $1, Y6, X7
+	VPADDD X7, X6, X6
+	VPADDD (DX), X6, X6
+	// Round by 64 and saturate to [0,127], exactly as in readoutUnits.
+	VPADDD X10, X6, X6
+	VPSRAD $6, X6, X6
+	VPACKSSDW X6, X6, X6
+	VPACKSSWB X6, X6, X6
+	VPMAXSB X8, X6, X6
+	VMOVD X6, (AX)
+	ADDQ $4, AX
+	ADDQ $16, DX
+	DECL R8
+	JNZ mixLoop
+	VZEROUPPER
+	RET
+
+// Each dword lane computes one neuron. Four independent partial sums
+// keep the VNNI dependency chain short.
+#define DENSE_BLOCK \
+	VPBROADCASTD (AX)(R9*1), Z5; \
+	VPBROADCASTD 4(AX)(R9*1), Z6; \
+	VPBROADCASTD 8(AX)(R9*1), Z7; \
+	VPBROADCASTD 12(AX)(R9*1), Z8; \
+	VPDPBUSD (BX), Z5, Z1; \
+	VPDPBUSD 64(BX), Z6, Z2; \
+	VPDPBUSD 128(BX), Z7, Z3; \
+	VPDPBUSD 192(BX), Z8, Z4; \
+	ADDQ $256, BX; \
+	ADDQ $16, R9
+
+// S/L: input and output sizes are multiples of 16. The H1 -> H3 skip
+// is in 1/127 units, so multiply it by 64 before adding to the bias.
+TEXT ·denseVNNI512(SB),NOSPLIT,$0-56
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), AX
+	MOVQ packed+16(FP), BX
+	MOVQ bias+24(FP), CX
+	MOVQ skip+32(FP), DX
+	MOVQ inputs+40(FP), R10
+	MOVQ width+48(FP), R8
+	VPXORD Z9, Z9, Z9
+	MOVL $32, R9
+	VPBROADCASTD R9, Z10
+	MOVL $127, R9
+	VPBROADCASTD R9, Z11
+denseTile:
+	VMOVDQU32 (CX), Z1
+	TESTQ DX, DX
+	JZ denseNoSkip
+	VPMOVZXBD (DX), Z2
+	VPSLLD $6, Z2, Z2
+	VPADDD Z2, Z1, Z1
+	ADDQ $16, DX
+denseNoSkip:
+	VPXORD Z2, Z2, Z2
+	VPXORD Z3, Z3, Z3
+	VPXORD Z4, Z4, Z4
+	XORL R9, R9
+denseBlock:
+	DENSE_BLOCK
+	CMPQ R9, R10
+	JNE denseBlock
+	VPADDD Z2, Z1, Z1
+	VPADDD Z4, Z3, Z3
+	VPADDD Z3, Z1, Z1
+	VPADDD Z10, Z1, Z1
+	VPSRAD $6, Z1, Z1
+	VPMAXSD Z9, Z1, Z1
+	VPMINSD Z11, Z1, Z1
+	VPMOVDB Z1, (DI)
+	ADDQ $16, DI
+	ADDQ $64, CX
+	SUBQ $16, R8
+	JNZ denseTile
+	VZEROUPPER
+	RET
+
+// Dense 64 -> 16/32/64 -> 1 correction.
+TEXT ·deepVNNI512(SB),NOSPLIT,$0-44
+	MOVQ h+0(FP), AX
+	MOVQ packed+8(FP), BX
+	MOVQ bias+16(FP), CX
+	MOVQ v+24(FP), DX
+	MOVQ width+32(FP), R8
+	VPXORD Z0, Z0, Z0
+	VPXORD Z9, Z9, Z9
+	MOVL $32, R9
+	VPBROADCASTD R9, Z10
+	MOVL $127, R9
+	VPBROADCASTD R9, Z11
+deepTile:
+	VMOVDQU32 (CX), Z1
+	VPXORD Z2, Z2, Z2
+	VPXORD Z3, Z3, Z3
+	VPXORD Z4, Z4, Z4
+	XORL R9, R9
+deepBlock:
+	DENSE_BLOCK
+	CMPQ R9, $64
+	JNE deepBlock
+	VPADDD Z2, Z1, Z1
+	VPADDD Z4, Z3, Z3
+	VPADDD Z3, Z1, Z1
+	VPADDD Z10, Z1, Z1
+	VPSRAD $6, Z1, Z1
+	VPMAXSD Z9, Z1, Z1
+	VPMINSD Z11, Z1, Z1
+	VPMULLD (DX), Z1, Z1
+	VPADDD Z1, Z0, Z0
+	ADDQ $64, CX
+	ADDQ $64, DX
+	SUBQ $16, R8
+	JNZ deepTile
+	VEXTRACTI64X4 $1, Z0, Y1
+	VPADDD Y1, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPHADDD X0, X0, X0
+	VPHADDD X0, X0, X0
+	VMOVD X0, AX
+	MOVL AX, ret+40(FP)
+	VZEROUPPER
+	RET
+
+// Each pair sums without saturation: 2*127*127 < 32768.
+TEXT ·dotSSE2(SB),NOSPLIT,$0-20
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	PXOR X0, X0
+	PXOR X5, X5
+	MOVL $4, CX
+loopSSE:
+	MOVOU (AX), X1
+	MOVOU X1, X2
+	PUNPCKLBW X5, X1
+	PUNPCKHBW X5, X2
+	MOVOU (BX), X3
+	MOVOU X3, X4
+	PUNPCKLBW X3, X3
+	PUNPCKHBW X4, X4
+	PSRAW $8, X3
+	PSRAW $8, X4
+	PMADDWL X3, X1
+	PMADDWL X4, X2
+	PADDL X1, X0
+	PADDL X2, X0
+	ADDQ $16, AX
+	ADDQ $16, BX
+	DECL CX
+	JNZ loopSSE
+	PSHUFL $0x4e, X0, X1
+	PADDL X1, X0
+	PSHUFL $0xb1, X0, X1
+	PADDL X1, X0
+	MOVL X0, ret+16(FP)
+	RET
+
+TEXT ·dotAVX2(SB),NOSPLIT,$0-20
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	VMOVDQU (AX), Y0
+	VMOVDQU 32(AX), Y1
+	VPMADDUBSW (BX), Y0, Y0
+	VPMADDUBSW 32(BX), Y1, Y1
+	VPCMPEQW Y2, Y2, Y2
+	VPSRLW $15, Y2, Y2
+	VPMADDWD Y2, Y0, Y0
+	VPMADDWD Y2, Y1, Y1
+	VPADDD Y1, Y0, Y0
+	JMP reduce256<>(SB)
+
+TEXT ·dotVEX(SB),NOSPLIT,$0-20
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	VPXOR Y0, Y0, Y0
+	VMOVDQU (AX), Y1
+	// VEX.256 VPDPBUSD ymm0,ymm1,[rbx] (not EVEX AVX512VL).
+	BYTE $0xc4; BYTE $0xe2; BYTE $0x75; BYTE $0x50; BYTE $0x03
+	VMOVDQU 32(AX), Y1
+	BYTE $0xc4; BYTE $0xe2; BYTE $0x75; BYTE $0x50; BYTE $0x43; BYTE $0x20
+	JMP reduce256<>(SB)
+
+TEXT reduce256<>(SB),NOSPLIT,$0-20
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPHADDD X0, X0, X0
+	VPHADDD X0, X0, X0
+	VMOVD X0, AX
+	MOVL AX, ret+16(FP)
+	VZEROUPPER
+	RET
+
+// Dword multiply-add: no AVX512BW or VNNI requirement.
+TEXT ·dotF(SB),NOSPLIT,$0-20
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	VPXORD Z0,Z0,Z0
+	MOVL $4, CX
+loopF:
+	VPMOVZXBD (AX), Z1
+	VPMOVSXBD (BX), Z2
+	VPMULLD Z1, Z2, Z1
+	VPADDD Z1, Z0, Z0
+	ADDQ $16, AX
+	ADDQ $16, BX
+	DECL CX
+	JNZ loopF
+	JMP reduce512<>(SB)
+
+TEXT ·dotZ(SB),NOSPLIT,$0-20
+	MOVQ a+0(FP), AX
+	MOVQ w+8(FP), BX
+	VPXORD Z0,Z0,Z0
+	VMOVDQU32 (AX), Z1
+	VPDPBUSD (BX), Z1, Z0
+	JMP reduce512<>(SB)
+
+TEXT reduce512<>(SB),NOSPLIT,$0-20
+	VEXTRACTI64X4 $1, Z0, Y1
+	VPADDD Y1, Y0, Y0
+	JMP reduce256<>(SB)
